@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Build one PlatformIO environment of one shq-suite firmware project, for the Myaló `firmware` job.
+#
+#   scripts/myalo/firmware --project <dir> --env <platformio env>
+#
+# Contract (scripts/myalo/README.md): builds exactly `pio run -d <dir> -e <env>`, never a target
+# (upload, uploadfs, monitor, ...), and copies firmware.bin (bootloader.bin and partitions.bin where
+# produced) plus size.txt, PlatformIO's RAM/flash summary, into $MYALO_SCRATCH/firmware/.
+# PlatformIO Core is pinned and installed once into a venv under $HOME, the job's cache; its
+# platforms, compilers and libraries live under $HOME too, so they are downloaded once.
+#
+# Exit codes: 0 built, 1 the build failed (compile or link error), 2 refused arguments,
+# 100 environment fault (python, pip, a platform or package download, a missing command).
+# Reads no secret; reaches nothing but PlatformIO's and PyPI's package servers (and the
+# platform URL a project's platformio.ini names).
+
+set -euo pipefail
+
+readonly PIO_VERSION="6.2.0"
+readonly HEARTBEAT_S=30
+readonly DEFAULT_JOBS=4
+
+say() { printf 'firmware: %s\n' "$*"; }
+refuse() {
+	say "refused: $*"
+	exit 2
+}
+env_fault() {
+	say "environment fault: $*"
+	exit 100
+}
+red() {
+	say "build failed: $*"
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+usage: scripts/myalo/firmware --project <dir> --env <platformio env>
+Builds one environment of one PlatformIO project in shq-suite. Takes no target: it never
+uploads, flashes or monitors.
+EOF
+}
+
+# --- Heartbeat: a line every HEARTBEAT_S seconds while a long step runs. ------------------------
+
+heartbeat_pid=""
+start_heartbeat() {
+	local what=$1 since
+	since=$(date +%s)
+	(
+		while sleep "$HEARTBEAT_S" >/dev/null 2>&1; do
+			printf 'firmware: still %s (%ss)\n' "$what" "$(($(date +%s) - since))"
+		done
+	) &
+	heartbeat_pid=$!
+}
+stop_heartbeat() {
+	if [[ -n $heartbeat_pid ]]; then
+		kill "$heartbeat_pid" 2>/dev/null || true
+		wait "$heartbeat_pid" 2>/dev/null || true
+		heartbeat_pid=""
+	fi
+}
+trap stop_heartbeat EXIT
+
+# Run a command with a heartbeat, its output both shown and kept in a log; returns its exit code.
+run_logged() {
+	local what=$1 log=$2 rc=0
+	shift 2
+	start_heartbeat "$what"
+	"$@" 2>&1 | tee "$log" || rc=${PIPESTATUS[0]}
+	stop_heartbeat
+	return "$rc"
+}
+
+# A dependency that does not exist is the project's mistake (exit 1), not the environment's.
+unknown_package() {
+	grep -qE '(UnknownPackageError|Could not find the package|UnknownBoard|Unknown board ID)' "$1"
+}
+
+output() {
+	if [[ -n ${MYALO_OUTPUT:-} ]]; then
+		printf '%s=%s\n' "$1" "$2" >>"$MYALO_OUTPUT"
+	fi
+}
+
+# --- Arguments ---------------------------------------------------------------------------------
+
+project=""
+env_name=""
+while (($# > 0)); do
+	case $1 in
+	--project)
+		(($# >= 2)) || refuse "--project needs a value"
+		project=$2
+		shift 2
+		;;
+	--project=*)
+		project=${1#--project=}
+		shift
+		;;
+	--env)
+		(($# >= 2)) || refuse "--env needs a value"
+		env_name=$2
+		shift 2
+		;;
+	--env=*)
+		env_name=${1#--env=}
+		shift
+		;;
+	-t | -t* | --target | --target=*)
+		refuse "this script builds only; it takes no target ($1)"
+		;;
+	-h | --help)
+		usage
+		exit 2
+		;;
+	*)
+		usage
+		refuse "unknown argument '$1'"
+		;;
+	esac
+done
+
+[[ -n $project ]] || refuse "--project is required"
+[[ -n $env_name ]] || refuse "--env is required"
+
+# A project is a relative directory inside the repository: no absolute path, no '..'.
+if [[ ! $project =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ /$project/ == */../* ]]; then
+	refuse "project '$project' is not a directory of this repository"
+fi
+[[ $env_name =~ ^[A-Za-z0-9_.-]+$ ]] || refuse "env '$env_name' is not a PlatformIO environment name"
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+project_dir="$repo/${project%/}"
+[[ -d $project_dir ]] || refuse "no directory '$project' in shq-suite"
+ini="$project_dir/platformio.ini"
+[[ -f $ini ]] || refuse "'$project' has no platformio.ini"
+
+mapfile -t declared < <(sed -n 's/^[[:space:]]*\[env:[[:space:]]*\([^]]*[^][:space:]]\)[[:space:]]*\].*/\1/p' "$ini")
+found=0
+for e in "${declared[@]}"; do
+	[[ $e == "$env_name" ]] && found=1
+done
+((found)) || refuse "'$project/platformio.ini' declares no env '$env_name' (it declares: ${declared[*]:-none})"
+
+# --- Environment -------------------------------------------------------------------------------
+
+[[ -n ${HOME:-} && -d $HOME ]] || env_fault "HOME is not set to a directory"
+[[ -n ${MYALO_SCRATCH:-} ]] || env_fault "MYALO_SCRATCH is not set"
+for cmd in python3 tee sed date; do
+	command -v "$cmd" >/dev/null 2>&1 || env_fault "missing command: $cmd"
+done
+
+export PLATFORMIO_CORE_DIR="$HOME/.platformio"
+export PLATFORMIO_SETTING_ENABLE_TELEMETRY=no
+export PLATFORMIO_SETTING_CHECK_PLATFORMIO_INTERVAL=36500
+export PLATFORMIO_DISABLE_PROGRESSBAR=true
+export PLATFORMIO_NO_ANSI=true
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+export PIP_NO_INPUT=1
+
+out_dir="$MYALO_SCRATCH/firmware"
+log_dir="$MYALO_SCRATCH/firmware-logs"
+mkdir -p "$out_dir" "$log_dir"
+
+t_start=$(date +%s)
+say "project $project, env $env_name, PlatformIO Core $PIO_VERSION, $(python3 --version 2>&1)"
+
+# --- PlatformIO Core, pinned, in a venv under $HOME --------------------------------------------
+
+venv="$HOME/.myalo-firmware/platformio-$PIO_VERSION"
+pio="$venv/bin/pio"
+pio_ok() {
+	[[ -x $pio ]] && "$pio" --version 2>/dev/null | grep -qF "version $PIO_VERSION"
+}
+
+t_phase=$(date +%s)
+if pio_ok; then
+	pio_cache=warm
+	say "reusing PlatformIO Core $PIO_VERSION from the cache"
+else
+	pio_cache=cold
+	say "installing PlatformIO Core $PIO_VERSION into the cache"
+	rm -rf "$venv"
+	mkdir -p "$(dirname "$venv")"
+	python3 -m venv "$venv" >"$log_dir/venv.log" 2>&1 || {
+		cat "$log_dir/venv.log"
+		env_fault "python3 -m venv failed"
+	}
+	run_logged "installing PlatformIO Core" "$log_dir/pip.log" \
+		"$venv/bin/python" -m pip install --quiet "platformio==$PIO_VERSION" ||
+		env_fault "pip could not install platformio==$PIO_VERSION"
+	pio_ok || env_fault "PlatformIO Core $PIO_VERSION installed but does not run on $(python3 --version 2>&1)"
+fi
+t_pio=$(($(date +%s) - t_phase))
+
+# --- Packages: the platform, its toolchains and the libraries, before the build ----------------
+
+t_phase=$(date +%s)
+run_logged "installing packages" "$log_dir/packages.log" \
+	"$pio" pkg install -d "$project_dir" -e "$env_name" || {
+	unknown_package "$log_dir/packages.log" &&
+		red "$project/platformio.ini names a package, version or board that does not exist (see the log above)"
+	env_fault "PlatformIO could not install the packages for $project/$env_name"
+}
+t_pkg=$(($(date +%s) - t_phase))
+
+# --- The build: exactly one environment, no target ---------------------------------------------
+
+# SCons would otherwise run one compiler per host core, not per core the job was given, and the
+# runner's sandbox neither enforces nor tells us the job's vCPU. So: FIRMWARE_JOBS when set, else
+# DEFAULT_JOBS (the `firmware` definition's vcpu), never more than nproc or a cgroup v2 quota.
+build_jobs=${FIRMWARE_JOBS:-$DEFAULT_JOBS}
+[[ $build_jobs =~ ^[1-9][0-9]*$ ]] || env_fault "FIRMWARE_JOBS must be a positive number, not '$build_jobs'"
+host_cores=$(nproc 2>/dev/null || echo 1)
+((host_cores < build_jobs)) && build_jobs=$host_cores
+if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+	read -r quota period </sys/fs/cgroup/cpu.max || true
+	if [[ ${quota:-max} =~ ^[0-9]+$ && ${period:-0} =~ ^[1-9][0-9]*$ ]]; then
+		limit=$(((quota + period - 1) / period))
+		((limit >= 1 && limit < build_jobs)) && build_jobs=$limit
+	fi
+fi
+say "building with $build_jobs parallel jobs"
+
+t_phase=$(date +%s)
+build_log="$log_dir/build.log"
+build_rc=0
+run_logged "building $project/$env_name ($build_jobs jobs)" "$build_log" \
+	"$pio" run -d "$project_dir" -e "$env_name" -j "$build_jobs" || build_rc=$?
+t_build=$(($(date +%s) - t_phase))
+
+if ((build_rc != 0)); then
+	# A compiler or linker error is the code's; a download or install failure the environment's.
+	if grep -qE '(: (fatal )?error:|undefined reference|collect2|ld returned|\*\*\* \[)' "$build_log"; then
+		red "pio run exited $build_rc (compile or link error; see the log above)"
+	fi
+	if unknown_package "$build_log"; then
+		red "$project/platformio.ini names a package, version or board that does not exist (see the log above)"
+	fi
+	if grep -qiE '(HTTPClientError|ConnectionError|Connection refused|Could not resolve|Temporary failure in name resolution|Name or service not known|PackageException|Could not install|No space left|pip.*(failed|error))' "$build_log"; then
+		env_fault "pio run exited $build_rc during a download or install (see the log above)"
+	fi
+	red "pio run exited $build_rc (see the log above)"
+fi
+
+# --- Outputs -----------------------------------------------------------------------------------
+
+build_dir="$project_dir/.pio/build/$env_name"
+[[ -f $build_dir/firmware.bin ]] || red "the build produced no firmware.bin in .pio/build/$env_name"
+cp "$build_dir/firmware.bin" "$out_dir/"
+for f in bootloader.bin partitions.bin; do
+	if [[ -f $build_dir/$f ]]; then cp "$build_dir/$f" "$out_dir/"; fi
+done
+
+summary=$(grep -E '^(RAM|Flash):' "$build_log" || true)
+[[ -n $summary ]] || red "PlatformIO printed no RAM/flash summary"
+commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)
+{
+	printf 'project: %s\nenv: %s\ncommit: %s\nplatformio: %s\n\n' "$project" "$env_name" "$commit" "$PIO_VERSION"
+	printf '%s\n' "$summary"
+} >"$out_dir/size.txt"
+
+ram_pct=$(sed -n 's/^RAM:.*[[:space:]]\([0-9.]*\)% .*/\1/p' <<<"$summary")
+flash_pct=$(sed -n 's/^Flash:.*[[:space:]]\([0-9.]*\)% .*/\1/p' <<<"$summary")
+t_total=$(($(date +%s) - t_start))
+
+output firmware.ram_pct "$ram_pct"
+output firmware.flash_pct "$flash_pct"
+output firmware.platformio_cache "$pio_cache"
+output firmware.seconds "$t_total"
+
+say "built $project/$env_name: RAM $ram_pct %, flash $flash_pct %"
+say "times: platformio ${t_pio}s ($pio_cache), packages ${t_pkg}s, build ${t_build}s, total ${t_total}s"
+say "artefact: $(cd "$out_dir" && echo *)"
